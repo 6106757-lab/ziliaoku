@@ -1,27 +1,46 @@
 import os
-import json
-import secrets
+import re
 import base64
 import urllib.parse
 import subprocess
+import sys
 from flask import Flask, request, render_template_string, redirect, session, jsonify
 
 app = Flask(__name__)
-app.secret_key = 'singbox-reality-panel-key'
+app.secret_key = 'anytls-panel-secret-key-v3'
 
-CONFIG_DIR = '/etc/sing-box'
-CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.json')
-PUB_KEY_PATH = os.path.join(CONFIG_DIR, 'public_key.txt')
+# 获取当前程序运行的绝对路径目录
+if getattr(sys, 'frozen', False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 所有配置文件和内核都放在程序同级目录下
+CONFIG_DIR = os.path.join(BASE_DIR, 'data')
+os.makedirs(CONFIG_DIR, exist_ok=True)
+
+CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.yaml')
+CERT_PATH = os.path.join(CONFIG_DIR, 'server.crt')
+KEY_PATH = os.path.join(CONFIG_DIR, 'server.key')
+
 PWD_PATH = os.path.join(CONFIG_DIR, 'panel_pwd.txt')
 IP_PATH = os.path.join(CONFIG_DIR, 'server_ip.txt')
+DOMAIN_PATH = os.path.join(CONFIG_DIR, 'cert_domain.txt')
+CERT_TYPE_PATH = os.path.join(CONFIG_DIR, 'cert_type.txt')
+SNI_PATH = os.path.join(CONFIG_DIR, 'client_sni.txt')
+FP_PATH = os.path.join(CONFIG_DIR, 'client_fp.txt')
+INSECURE_PATH = os.path.join(CONFIG_DIR, 'client_insecure.txt')
 
-sb_process = None
+MIHOMO_BIN_PATH = os.path.join(BASE_DIR, 'mihomo')
+if not os.path.exists(MIHOMO_BIN_PATH):
+    MIHOMO_BIN_PATH = 'mihomo'
 
-# --- 工具函数 ---
+mihomo_process = None
+
 def get_file_content(path, default=""):
     if os.path.exists(path):
         try:
-            with open(path, 'r') as f:
+            with open(path, 'r', encoding='utf-8') as f:
                 return f.read().strip()
         except:
             pass
@@ -29,75 +48,166 @@ def get_file_content(path, default=""):
 
 def write_file_content(path, content):
     try:
-        with open(path, 'w') as f:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
             f.write(content.strip() + '\n')
     except Exception as e:
-        print(f"写入文件 {path} 失败:", e)
+        print(f"写入文件 {path} 出错:", e)
 
-def get_panel_password():
-    return get_file_content(PWD_PATH, 'admin')
+def get_cert_details():
+    details = {
+        'subject': '未生成',
+        'start_date': '未知',
+        'end_date': '未知',
+        'status': '未知'
+    }
+    if not os.path.exists(CERT_PATH):
+        return details
+    try:
+        subject_res = subprocess.run(
+            ["openssl", "x509", "-subject", "-noout", "-in", CERT_PATH],
+            capture_output=True, text=True, check=True
+        )
+        sub_str = subject_res.stdout.strip()
+        cn_match = re.search(r'CN\s*=\s*([^,\n]+)', sub_str)
+        if cn_match:
+            details['subject'] = cn_match.group(1).strip()
+        else:
+            details['subject'] = sub_str
 
-def get_server_ip():
-    if os.path.exists(IP_PATH):
-        return get_file_content(IP_PATH)
+        dates_res = subprocess.run(
+            ["openssl", "x509", "-dates", "-noout", "-in", CERT_PATH],
+            capture_output=True, text=True, check=True
+        )
+        dates_str = dates_res.stdout.strip()
+        start_match = re.search(r'notBefore=(.*)', dates_str)
+        end_match = re.search(r'notAfter=(.*)', dates_str)
+        
+        if start_match:
+            details['start_date'] = start_match.group(1).strip()
+        if end_match:
+            details['end_date'] = end_match.group(1).strip()
+            
+        details['status'] = '生效中'
+    except Exception as e:
+        details['status'] = f"解析失败: {str(e)}"
+    return details
+
+def generate_self_signed(domain):
+    if not domain:
+        domain = "anytls"
+    try:
+        cmd = [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", 
+            "-keyout", KEY_PATH, "-out", CERT_PATH, "-sha256", 
+            "-days", "3650", "-nodes", "-subj", f"/CN={domain}"
+        ]
+        if "." in domain:
+            cmd += ["-addext", f"subjectAltName=DNS:{domain}"]
+        subprocess.run(cmd, check=True)
+        return True
+    except Exception as e:
+        print("生成自签名证书出错:", e)
+        return False
+
+def restart_mihomo_kernel():
+    global mihomo_process
+    if mihomo_process:
+        try:
+            mihomo_process.terminate()
+            mihomo_process.wait(timeout=5)
+        except Exception as e:
+            print("停止旧进程出错:", e)
+            
+    print(f"正在启动新的 Mihomo 进程，路径: {MIHOMO_BIN_PATH}")
+    try:
+        mihomo_process = subprocess.Popen([MIHOMO_BIN_PATH, "-d", CONFIG_DIR])
+    except Exception as e:
+        print(f"启动 Mihomo 进程失败，请确保内核文件存在且有执行权限: {e}")
+
+def get_auto_ip():
     try:
         import urllib.request
         return urllib.request.urlopen('https://api.ipify.org', timeout=3).read().decode('utf-8')
     except:
         return "127.0.0.1"
 
-# 管理 Sing-box 子进程
-def restart_singbox_kernel():
-    global sb_process
-    if sb_process:
+def get_panel_password():
+    if os.path.exists(PWD_PATH):
         try:
-            sb_process.terminate()
-            sb_process.wait(timeout=5)
-        except Exception as e:
-            print("停止旧进程出错:", e)
-            
-    print("正在启动 Sing-box 进程...")
-    sb_process = subprocess.Popen(["/usr/local/bin/sing-box", "run", "-c", CONFIG_PATH])
+            with open(PWD_PATH, 'r', encoding='utf-8') as f:
+                return f.read().strip()
+        except:
+            pass
+    return "admin"
 
-# 加载配置
+def get_server_ip():
+    if os.path.exists(IP_PATH):
+        try:
+            with open(IP_PATH, 'r', encoding='utf-8') as f:
+                return f.read().strip()
+        except:
+            pass
+    return get_auto_ip()
+
 def load_config_data():
     config = {
-        'port': '443',
-        'users': [('admin', 'adminpassword')],
-        'padding_scheme': "stop=3\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
-        'server_name': 'yahoo.com',
-        'private_key': '',
-        'public_key': get_file_content(PUB_KEY_PATH),
-        'short_id': '',
-        'server_ip': get_server_ip()
+        'port': '8443',
+        'users': [('username1', '密码1')],
+        'padding_scheme': "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000",
+        'cert_type': get_file_content(CERT_TYPE_PATH, 'self_signed'),
+        'cert_domain': get_file_content(DOMAIN_PATH, 'cloudflare.com'),
+        'cert_pem': '',
+        'key_pem': '',
+        'server_ip': get_server_ip(),
+        'client_sni': get_file_content(SNI_PATH, 'cloudflare.com'),
+        'client_fp': get_file_content(FP_PATH, 'chrome'),
+        'client_insecure': get_file_content(INSECURE_PATH, 'true')
     }
     
     if os.path.exists(CONFIG_PATH):
         try:
-            with open(CONFIG_PATH, 'r') as f:
-                data = json.load(f)
-            inbound = data['inbounds'][0]
-            config['port'] = str(inbound.get('listen_port', 443))
+            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+                content = f.read()
             
-            # 解析用户
-            users_list = []
-            for u in inbound.get('users', []):
-                users_list.append((u.get('name'), u.get('password')))
-            if users_list:
-                config['users'] = users_list
+            port_match = re.search(r'port:\s*(\d+)', content)
+            if port_match:
+                config['port'] = port_match.group(1)
                 
-            # 解析混淆策略
-            config['padding_scheme'] = '\n'.join(inbound.get('padding_scheme', []))
-            
-            # 解析 Reality
-            tls = inbound.get('tls', {})
-            config['server_name'] = tls.get('server_name', 'yahoo.com')
-            
-            reality = tls.get('reality', {})
-            config['private_key'] = reality.get('private_key', '')
-            config['short_id'] = reality.get('short_id', '')
+            users_block = re.search(r'users:\s*\n(.*?)\n\s*(?:certificate|private-key|padding-scheme):', content, re.DOTALL)
+            if users_block:
+                users_list = []
+                for line in users_block.group(1).split('\n'):
+                    line = line.strip()
+                    if line and ':' in line:
+                        u, p = line.split(':', 1)
+                        users_list.append((u.strip(), p.strip()))
+                if users_list:
+                    config['users'] = users_list
+                    
+            padding_block = re.search(r'padding-scheme:\s*\|\s*\n(.*)', content, re.DOTALL)
+            if padding_block:
+                lines = padding_block.group(1).split('\n')
+                clean_lines = []
+                for l in lines:
+                    if l.startswith('   '):
+                        clean_lines.append(l[3:])
+                    elif l.startswith('  '):
+                        clean_lines.append(l[2:])
+                    else:
+                        clean_lines.append(l)
+                config['padding_scheme'] = '\n'.join(clean_lines).strip()
         except Exception as e:
-            print("解析 config.json 失败:", e)
+            print("解析配置出错:", e)
+
+    if os.path.exists(CERT_PATH) and os.path.exists(KEY_PATH):
+        try:
+            with open(CERT_PATH, 'r', encoding='utf-8') as f:
+                config['cert_pem'] = f.read().strip()
+            with open(KEY_PATH, 'r', encoding='utf-8') as f:
+                config['key_pem'] = f.read().strip()
+        except:
+            pass
             
     return config
 
@@ -105,7 +215,7 @@ HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Sing-box Reality 旗舰版面板</title>
+    <title>AnyTLS Mihomo 旗舰版面板</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <script src="https://cdn.tailwindcss.com"></script>
@@ -114,81 +224,119 @@ HTML_TEMPLATE = """
 <body class="bg-gray-50 text-gray-800 min-h-screen">
     <div class="container mx-auto max-w-4xl py-8 px-4">
         <div class="bg-white rounded-xl shadow-lg overflow-hidden p-6 md:p-8">
-            <!-- 导航 -->
-            <div class="flex justify-between items-center border-b pb-4 mb-6">
+            <div class="flex flex-col md:flex-row justify-between items-start md:items-center border-b pb-4 mb-6 gap-4">
                 <div>
-                    <h1 class="text-2xl font-bold text-indigo-600">Sing-box AnyTLS+Reality 面板</h1>
-                    <p class="text-xs text-gray-400 mt-1">集成一键生成 Reality 密钥对、Short ID 与动态订阅</p>
+                    <h1 class="text-2xl font-bold text-indigo-600">AnyTLS-Mihomo (旗舰版面板)</h1>
+                    <p class="text-xs text-gray-400 mt-1">完全掌控端口、账号、多维证书管理及客户端参数调校</p>
                 </div>
-                <div class="flex gap-2">
-                    <button onclick="openTab('config-tab')" class="text-sm bg-indigo-50 text-indigo-700 px-4 py-2 rounded font-semibold">系统配置</button>
-                    <button onclick="openTab('security-tab')" class="text-sm bg-gray-100 text-gray-700 px-4 py-2 rounded font-semibold">安全设置</button>
-                    <a href="/logout" class="text-sm bg-red-100 text-red-700 px-4 py-2 rounded font-semibold">退出</a>
+                <div class="flex gap-2 w-full md:w-auto">
+                    <button onclick="openTab('config-tab')" class="flex-1 md:flex-none text-sm bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-4 py-2 rounded font-semibold">系统配置</button>
+                    <button onclick="openTab('security-tab')" class="flex-1 md:flex-none text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded font-semibold">安全设置</button>
+                    <a href="/logout" class="text-center text-sm bg-red-100 hover:bg-red-200 text-red-700 px-4 py-2 rounded font-semibold">退出</a>
                 </div>
             </div>
 
-            <!-- TAB 1: 系统配置 -->
             <div id="config-tab" class="tab-content space-y-6">
-                <!-- 动态订阅 -->
                 <div class="bg-indigo-50 border border-indigo-200 rounded-lg p-4">
                     <h3 class="text-sm font-bold text-indigo-800 mb-1">🔗 我的动态订阅链接</h3>
-                    <p class="text-xs text-indigo-600 mb-2">一键复制此链接贴入 NekoBox / v2rayN 等，将自动同步配置并带有公钥参数：</p>
+                    <p class="text-xs text-indigo-600 mb-2">可直接将此链接填入 NekoBox / v2rayN 等：</p>
                     <div class="flex gap-2">
                         <input type="text" id="subUrlInput" readonly class="flex-1 bg-white border border-indigo-300 rounded px-3 py-1.5 text-xs text-gray-600 outline-none">
-                        <button type="button" onclick="copySubUrl()" class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 rounded shadow">复制订阅</button>
+                        <button onclick="copySubUrl()" class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 rounded shadow">复制订阅</button>
                     </div>
                 </div>
 
                 <form id="configForm" class="space-y-6">
-                    <!-- 基本网络配置 -->
                     <div class="bg-gray-50 p-4 rounded-lg border space-y-4">
                         <h3 class="text-sm font-bold text-gray-700 border-b pb-1">🌐 核心服务参数</h3>
-                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
-                                <label class="block text-xs font-semibold text-gray-600 mb-1">服务器 IP (用于节点导出)</label>
+                                <label class="block text-xs font-semibold text-gray-600 mb-1">服务器 IP 或 域名 (用于节点导出)</label>
                                 <input type="text" name="server_ip" value="{{ config.server_ip }}" class="w-full border rounded px-3 py-1.5 text-sm outline-none" required>
                             </div>
                             <div>
-                                <label class="block text-xs font-semibold text-gray-600 mb-1">监听端口 (Port)</label>
+                                <label class="block text-xs font-semibold text-gray-600 mb-1">服务端监听端口 (Port)</label>
                                 <input type="number" name="port" id="portInput" value="{{ config.port }}" class="w-full border rounded px-3 py-1.5 text-sm outline-none" required min="1" max="65535">
                             </div>
-                            <div>
-                                <label class="block text-xs font-semibold text-gray-600 mb-1">伪装目标域名 (server_name)</label>
-                                <input type="text" name="server_name" id="serverNameInput" value="{{ config.server_name }}" class="w-full border rounded px-3 py-1.5 text-sm outline-none" required>
-                            </div>
                         </div>
                     </div>
 
-                    <!-- Reality 密钥专属管理板块 -->
                     <div class="bg-gray-50 p-4 rounded-lg border space-y-4">
                         <div class="flex justify-between items-center border-b pb-1">
-                            <h3 class="text-sm font-bold text-gray-700">🔑 Reality 密钥与安全管理</h3>
-                            <button type="button" onclick="generateNewKeys()" class="text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1 rounded font-semibold border border-indigo-100">
-                                🔄 重新生成全新密钥对
+                            <h3 class="text-sm font-bold text-gray-700">🔒 证书配置与管理</h3>
+                            <span class="text-xs text-gray-500">当前证书绑定域名: <strong class="text-indigo-600">{{ cert_details.subject }}</strong></span>
+                        </div>
+
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-600 mb-1">证书绑定域名/伪装域名 (Domain)</label>
+                                <input type="text" name="cert_domain" id="certDomainInput" value="{{ config.cert_domain }}" placeholder="例如 cloudflare.com" class="w-full border rounded px-3 py-1.5 text-sm outline-none" required>
+                                <span class="text-[10px] text-gray-400">用于自主签发及伪装</span>
+                            </div>
+                            <div class="bg-white border rounded p-3 text-xs space-y-1">
+                                <span class="font-bold text-gray-700 block mb-1">📝 证书有效期：</span>
+                                <div><span class="text-gray-500">生效时间：</span><span>{{ cert_details.start_date }}</span></div>
+                                <div><span class="text-gray-500">过期时间：</span><span class="text-red-500 font-bold">{{ cert_details.end_date }}</span></div>
+                            </div>
+                        </div>
+
+                        <div class="pt-2">
+                            <label class="block text-xs font-semibold text-gray-600 mb-2">证书来源类型</label>
+                            <div class="flex gap-4">
+                                <label class="flex items-center gap-1 cursor-pointer text-xs">
+                                    <input type="radio" name="cert_type" value="self_signed" {% if config.cert_type == 'self_signed' %}checked{% endif %} onclick="toggleCertInput(false)"> 自动生成自签名证书
+                                </label>
+                                <label class="flex items-center gap-1 cursor-pointer text-xs">
+                                    <input type="radio" name="cert_type" value="custom" {% if config.cert_type == 'custom' %}checked{% endif %} onclick="toggleCertInput(true)"> 手动贴入真实域名证书
+                                </label>
+                            </div>
+                        </div>
+
+                        <div id="renewDiv" class="{% if config.cert_type == 'custom' %}hidden{% endif %}">
+                            <button type="button" onclick="renewSelfSigned()" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold py-1.5 px-4 rounded border border-indigo-200">
+                                🔄 基于新域名一键重签 (10年期)
                             </button>
                         </div>
-                        <div class="space-y-3">
+
+                        <div id="customCertDiv" class="space-y-3 {% if config.cert_type == 'self_signed' %}hidden{% endif %}">
                             <div>
-                                <label class="block text-[11px] font-semibold text-gray-500 mb-1">服务端私钥 (private_key - 绝对保密)</label>
-                                <input type="text" name="private_key" id="privateKeyInput" value="{{ config.private_key }}" class="w-full border rounded px-3 py-1.5 text-xs font-mono outline-none" required readonly>
+                                <span class="block text-xs text-gray-500 mb-1">公钥 PEM 内容 (server.crt)</span>
+                                <textarea name="cert_pem" rows="4" placeholder="-----BEGIN CERTIFICATE-----" class="w-full border text-xs font-mono p-2 outline-none rounded">{{ config.cert_pem }}</textarea>
                             </div>
                             <div>
-                                <label class="block text-[11px] font-semibold text-gray-500 mb-1">客户端公钥 (public_key - 用于客户端导出分享)</label>
-                                <input type="text" name="public_key" id="publicKeyInput" value="{{ config.public_key }}" class="w-full border bg-white rounded px-3 py-1.5 text-xs font-mono outline-none" required readonly>
-                            </div>
-                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-                                <div>
-                                    <label class="block text-[11px] font-semibold text-gray-500 mb-1">短期握手标识 ID (short_id)</label>
-                                    <div class="flex gap-2">
-                                        <input type="text" name="short_id" id="shortIdInput" value="{{ config.short_id }}" class="flex-1 border rounded px-3 py-1.5 text-xs font-mono outline-none" required>
-                                        <button type="button" onclick="generateNewShortId()" class="bg-gray-200 hover:bg-gray-300 text-gray-700 px-3 py-1 rounded text-xs">随机</button>
-                                    </div>
-                                </div>
+                                <span class="block text-xs text-gray-500 mb-1">私钥 PEM 内容 (server.key)</span>
+                                <textarea name="key_pem" rows="4" placeholder="-----BEGIN PRIVATE KEY-----" class="w-full border text-xs font-mono p-2 outline-none rounded">{{ config.key_pem }}</textarea>
                             </div>
                         </div>
                     </div>
 
-                    <!-- 账号管理 -->
+                    <div class="bg-gray-50 p-4 rounded-lg border space-y-4">
+                        <h3 class="text-sm font-bold text-gray-700 border-b pb-1">⚙️ 客户端导出参数调校</h3>
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-600 mb-1">自定义 SNI (伪装目标)</label>
+                                <input type="text" name="client_sni" id="clientSniInput" value="{{ config.client_sni }}" class="w-full border rounded px-3 py-1.5 text-sm outline-none" required>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-600 mb-1">TLS 指纹 (Fingerprint)</label>
+                                <select name="client_fp" id="clientFpSelect" class="w-full border rounded px-3 py-1.5 text-sm outline-none bg-white">
+                                    <option value="chrome" {% if config.client_fp == 'chrome' %}selected{% endif %}>chrome</option>
+                                    <option value="firefox" {% if config.client_fp == 'firefox' %}selected{% endif %}>firefox</option>
+                                    <option value="safari" {% if config.client_fp == 'safari' %}selected{% endif %}>safari</option>
+                                    <option value="edge" {% if config.client_fp == 'edge' %}selected{% endif %}>edge</option>
+                                    <option value="randomized" {% if config.client_fp == 'randomized' %}selected{% endif %}>randomized</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-gray-600 mb-1">跳过证书验证 (AllowInsecure)</label>
+                                <select name="client_insecure" id="clientInsecureSelect" class="w-full border rounded px-3 py-1.5 text-sm outline-none bg-white">
+                                    <option value="true" {% if config.client_insecure == 'true' %}selected{% endif %}>true</option>
+                                    <option value="false" {% if config.client_insecure == 'false' %}selected{% endif %}>false</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+
                     <div class="bg-gray-50 p-4 rounded-lg border space-y-4">
                         <h3 class="text-sm font-bold text-gray-700 border-b pb-1">👥 用户管理与一键分享</h3>
                         <div id="usersContainer" class="space-y-2">
@@ -206,22 +354,20 @@ HTML_TEMPLATE = """
                         </button>
                     </div>
 
-                    <!-- Padding-Scheme -->
                     <div class="bg-gray-50 p-4 rounded-lg border space-y-2">
                         <h3 class="text-sm font-bold text-gray-700 border-b pb-1">📉 自定义混淆策略 (Padding-Scheme)</h3>
-                        <textarea name="padding_scheme" id="paddingInput" rows="4" class="w-full border rounded p-2 font-mono text-sm outline-none bg-white" required>{{ config.padding_scheme }}</textarea>
+                        <textarea name="padding_scheme" rows="6" class="w-full border rounded p-2 font-mono text-sm outline-none bg-white" required>{{ config.padding_scheme }}</textarea>
                     </div>
 
                     <div class="pt-4 border-t flex items-center justify-between">
                         <button type="submit" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-8 py-3 rounded shadow">
-                            保存并重启内核
+                            保存并重启生效
                         </button>
                         <span id="statusMsg" class="text-sm font-semibold"></span>
                     </div>
                 </form>
             </div>
 
-            <!-- TAB 2: 安全设置 -->
             <div id="security-tab" class="tab-content hidden space-y-6">
                 <div class="bg-gray-50 rounded-lg p-6 border">
                     <h3 class="text-lg font-bold text-gray-800 mb-4">🔑 修改面板登录密码</h3>
@@ -238,7 +384,6 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
-    <!-- 二维码弹窗 -->
     <div id="shareModal" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center hidden p-4 z-50">
         <div class="bg-white rounded-xl shadow-lg max-w-md w-full p-6 space-y-4">
             <div class="flex justify-between items-center border-b pb-2">
@@ -287,30 +432,47 @@ HTML_TEMPLATE = """
             }
         }
 
-        function generateNewKeys() {
-            if(!confirm("确定要重新生成 Reality 密钥对吗？这会让旧节点连接失效！")) return;
-            fetch('/generate_keys')
+        function toggleCertInput(show) {
+            const div = document.getElementById('customCertDiv');
+            const renewDiv = document.getElementById('renewDiv');
+            if (show) {
+                div.classList.remove('hidden');
+                renewDiv.classList.add('hidden');
+            } else {
+                div.classList.add('hidden');
+                renewDiv.classList.remove('hidden');
+            }
+        }
+
+        function renewSelfSigned() {
+            const domain = document.getElementById('certDomainInput').value;
+            if(!domain) {
+                alert("请先在域名输入框中填写你要绑定的域名！");
+                return;
+            }
+            if(!confirm("确认要为域名 [" + domain + "] 重新签发一张 10 年期的自签名证书吗？")) return;
+            
+            fetch('/renew_cert', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: "domain=" + encodeURIComponent(domain)
+            })
             .then(res => res.json())
             .then(data => {
-                document.getElementById('privateKeyInput').value = data.private_key;
-                document.getElementById('publicKeyInput').value = data.public_key;
+                if(data.status === 'success') {
+                    alert("证书重签成功！重启生效。");
+                    location.reload();
+                } else {
+                    alert("重签失败: " + data.message);
+                }
             });
         }
 
-        function generateNewShortId() {
-            fetch('/generate_short_id')
-            .then(res => res.json())
-            .then(data => {
-                document.getElementById('shortIdInput').value = data.short_id;
-            });
-        }
-
-        // 保存配置
         document.getElementById('configForm').addEventListener('submit', function(e) {
             e.preventDefault();
             const status = document.getElementById('statusMsg');
             status.className = "text-sm font-semibold text-blue-600";
-            status.innerText = "正在应用配置并重启内核中...";
+            status.innerText = "正在保存并重新构建内核中...";
 
             const formData = new FormData(this);
             fetch('/save', { method: 'POST', body: formData })
@@ -318,7 +480,7 @@ HTML_TEMPLATE = """
             .then(data => {
                 if (data.status === 'success') {
                     status.className = "text-sm font-semibold text-green-600";
-                    status.innerText = "🎉 保存成功，Sing-box 已重启运行！";
+                    status.innerText = "🎉 配置成功应用，内核已热重启！";
                     setTimeout(() => { location.reload(); }, 1500);
                 } else {
                     status.className = "text-sm font-semibold text-red-600";
@@ -327,7 +489,6 @@ HTML_TEMPLATE = """
             });
         });
 
-        // 修改密码
         document.getElementById('pwdForm').addEventListener('submit', function(e) {
             e.preventDefault();
             const status = document.getElementById('pwdStatus');
@@ -349,7 +510,6 @@ HTML_TEMPLATE = """
             });
         });
 
-        // 订阅配置
         const host = window.location.hostname;
         const panelPort = window.location.port ? ":" + window.location.port : "";
         document.getElementById('subUrlInput').value = "http://" + host + panelPort + "/sub";
@@ -358,27 +518,23 @@ HTML_TEMPLATE = """
             const input = document.getElementById('subUrlInput');
             input.select();
             document.execCommand('copy');
-            alert('订阅链接已复制！');
+            alert('订阅已复制，请填入客户端。');
         }
 
-        // 导出分享连接
         let qrcodeInstance = null;
         function showShare(user, pwd) {
-            const serverIp = document.querySelector('input[name="server_ip"]').value;
+            const serverIp = window.location.hostname;
             const port = document.getElementById('portInput').value;
-            const sni = document.getElementById('serverNameInput').value;
-            const pubKey = document.getElementById('publicKeyInput').value;
-            const shortId = document.getElementById('shortIdInput').value;
+            const sni = document.getElementById('clientSniInput').value;
+            const fp = document.getElementById('clientFpSelect').value;
+            const insecure = document.getElementById('clientInsecureSelect').value;
             
             const encodedPwd = encodeURIComponent(pwd);
-            const remarks = encodeURIComponent("AnyTLS+Reality-" + user);
+            const remarks = encodeURIComponent("AnyTLS-" + user);
             
-            // 按照 v2rayN / NekoBox 标准缩写格式精准拼接
             const shareUrl = "anytls://" + encodedPwd + "@" + serverIp + ":" + port + 
-                             "?security=reality&sni=" + encodeURIComponent(sni) + 
-                             "&fp=chrome&pbk=" + encodeURIComponent(pubKey) + 
-                             "&sid=" + encodeURIComponent(shortId) + 
-                             "&type=tcp#" + remarks;
+                             "?allowInsecure=" + insecure + "&sni=" + encodeURIComponent(sni) + 
+                             "&fingerprint=" + encodeURIComponent(fp) + "#" + remarks;
 
             document.getElementById('shareUrlInput').value = shareUrl;
             document.getElementById('shareModal').classList.remove('hidden');
@@ -403,7 +559,7 @@ HTML_TEMPLATE = """
             const input = document.getElementById('shareUrlInput');
             input.select();
             document.execCommand('copy');
-            alert('节点链接已复制！');
+            alert('一键导入节点已复制！');
         }
     </script>
 </body>
@@ -414,13 +570,13 @@ LOGIN_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>登录 Sing-box 配置面板</title>
+    <title>登录 AnyTLS 配置面板</title>
     <meta charset="utf-8">
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-gray-100 flex items-center justify-center min-h-screen">
     <div class="bg-white p-8 rounded-lg shadow-md w-full max-w-sm">
-        <h2 class="text-xl font-bold mb-4 text-center text-indigo-600">Sing-box 配置面板</h2>
+        <h2 class="text-xl font-bold mb-4 text-center text-indigo-600">AnyTLS-Mihomo 面板</h2>
         {% if error %}<div class="bg-red-100 text-red-700 p-2 rounded mb-4 text-sm">{{ error }}</div>{% endif %}
         <form action="/login" method="POST" class="space-y-4">
             <div>
@@ -439,7 +595,8 @@ def index():
     if not session.get('logged_in'):
         return render_template_string(LOGIN_TEMPLATE)
     config = load_config_data()
-    return render_template_string(HTML_TEMPLATE, config=config)
+    cert_details = get_cert_details()
+    return render_template_string(HTML_TEMPLATE, config=config, cert_details=cert_details)
 
 @app.route('/login', methods=['POST'])
 def login():
@@ -454,55 +611,41 @@ def logout():
     session.pop('logged_in', None)
     return redirect('/')
 
-# 实时调用内核生成公钥/私钥对
-@app.route('/generate_keys')
-def generate_keys_route():
-    if not session.get('logged_in'):
-        return jsonify({'status': 'error', 'message': '未登录'})
-    try:
-        res = subprocess.run(
-            ["/usr/local/bin/sing-box", "generate", "reality-keypair"],
-            capture_output=True, text=True, check=True
-        )
-        lines = res.stdout.strip().split('\n')
-        priv = ""
-        pub = ""
-        for line in lines:
-            if "PrivateKey:" in line:
-                priv = line.split("PrivateKey:")[1].strip()
-            if "PublicKey:" in line:
-                pub = line.split("PublicKey:")[1].strip()
-        return jsonify({'private_key': priv, 'public_key': pub})
-    except Exception as e:
-        return jsonify({'status': 'error', 'message': str(e)})
-
-# 生成随机 Short ID
-@app.route('/generate_short_id')
-def generate_short_id_route():
-    if not session.get('logged_in'):
-        return jsonify({'status': 'error', 'message': '未登录'})
-    return jsonify({'short_id': secrets.token_hex(8)})
-
-# 动态订阅接口 (同样输出为 v2rayN 标准协议参数)
 @app.route('/sub')
 def sub_route():
     config = load_config_data()
     server_ip = get_server_ip()
     port = config['port']
-    sni = config['server_name']
-    pub_key = config['public_key']
-    short_id = config['short_id']
+    sni = config['client_sni']
+    fp = config['client_fp']
+    insecure = config['client_insecure']
     
     links = []
     for u, p in config['users']:
         encoded_pwd = urllib.parse.quote(p)
-        remarks = urllib.parse.quote(f"AnyTLS+Reality-{u}")
-        link = f"anytls://{encoded_pwd}@{server_ip}:{port}?security=reality&sni={urllib.parse.quote(sni)}&fp=chrome&pbk={urllib.parse.quote(pub_key)}&sid={urllib.parse.quote(short_id)}&type=tcp#{remarks}"
+        remarks = urllib.parse.quote(f"AnyTLS-{u}")
+        link = f"anytls://{encoded_pwd}@{server_ip}:{port}?allowInsecure={insecure}&sni={urllib.parse.quote(sni)}&fingerprint={urllib.parse.quote(fp)}#{remarks}"
         links.append(link)
         
     sub_str = "\n".join(links)
     b64_sub = base64.b64encode(sub_str.encode('utf-8')).decode('utf-8')
     return b64_sub, 200, {'Content-Type': 'text/plain; charset=utf-8'}
+
+@app.route('/renew_cert', methods=['POST'])
+def renew_cert():
+    if not session.get('logged_in'):
+        return jsonify({'status': 'error', 'message': '未登录'})
+    domain = request.form.get('domain', 'cloudflare.com')
+    
+    write_file_content(DOMAIN_PATH, domain)
+    write_file_content(CERT_TYPE_PATH, 'self_signed')
+    
+    success = generate_self_signed(domain)
+    if success:
+        restart_mihomo_kernel()
+        return jsonify({'status': 'success'})
+    else:
+        return jsonify({'status': 'error', 'message': '证书生成失败，请检查 openssl 是否支持'})
 
 @app.route('/change_password', methods=['POST'])
 def change_password():
@@ -523,66 +666,64 @@ def save_config():
     try:
         port = request.form.get('port')
         server_ip = request.form.get('server_ip')
-        server_name = request.form.get('server_name')
-        private_key = request.form.get('private_key')
-        public_key = request.form.get('public_key')
-        short_id = request.form.get('short_id')
-        padding_scheme_raw = request.form.get('padding_scheme')
+        cert_domain = request.form.get('cert_domain')
+        cert_type = request.form.get('cert_type')
+        cert_pem = request.form.get('cert_pem')
+        key_pem = request.form.get('key_pem')
+        padding_scheme = request.form.get('padding_scheme')
+        
+        client_sni = request.form.get('client_sni')
+        client_fp = request.form.get('client_fp')
+        client_insecure = request.form.get('client_insecure')
         
         usernames = request.form.getlist('username[]')
         passwords = request.form.getlist('password[]')
         
-        # 1. 写入辅助文件
         write_file_content(IP_PATH, server_ip)
-        write_file_content(PUB_KEY_PATH, public_key)
-        write_file_content(os.path.join(CONFIG_DIR, 'short_id.txt'), short_id)
+        write_file_content(DOMAIN_PATH, cert_domain)
+        write_file_content(CERT_TYPE_PATH, cert_type)
+        write_file_content(SNI_PATH, client_sni)
+        write_file_content(FP_PATH, client_fp)
+        write_file_content(INSECURE_PATH, client_insecure)
         
-        # 2. 构造并生成规范的 JSON
-        users_list = []
+        if cert_type == 'self_signed':
+            generate_self_signed(cert_domain)
+        else:
+            with open(CERT_PATH, 'w', encoding='utf-8') as f:
+                f.write(cert_pem.strip() + '\n')
+            with open(KEY_PATH, 'w', encoding='utf-8') as f:
+                f.write(key_pem.strip() + '\n')
+                
+        users_str_list = []
         for u, p in zip(usernames, passwords):
             if u.strip() and p.strip():
-                users_list.append({
-                    "name": u.strip(),
-                    "password": p.strip()
-                })
-                
-        padding_scheme = [line.strip() for line in padding_scheme_raw.strip().split('\n') if line.strip()]
+                users_str_list.append(f"    {u.strip()}: {p.strip()}")
+        users_str = '\n'.join(users_str_list)
         
-        new_json_data = {
-            "inbounds": [
-                {
-                    "type": "anytls",
-                    "listen": "::",
-                    "listen_port": int(port),
-                    "users": users_list,
-                    "padding_scheme": padding_scheme,
-                    "tls": {
-                        "enabled": True,
-                        "server_name": server_name,
-                        "reality": {
-                            "enabled": True,
-                            "handshake": {
-                                "server": server_name,
-                                "server_port": 443
-                            },
-                            "private_key": private_key,
-                            "short_id": short_id
-                        }
-                    }
-                }
-            ]
-        }
+        padding_lines = [f"   {line}" for line in padding_scheme.strip().split('\n')]
+        padding_str = '\n'.join(padding_lines)
         
-        with open(CONFIG_PATH, 'w') as f:
-            json.dump(new_json_data, f, indent=4)
+        yaml_content = f"""listeners:
+- name: anytls-in-1
+  type: anytls
+  port: {port}
+  listen: 0.0.0.0
+  users:
+{users_str}
+  certificate: {CERT_PATH}
+  private-key: {KEY_PATH}
+  padding-scheme: |
+{padding_str}
+"""
+        with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+            f.write(yaml_content)
             
-        # 3. 重启子进程
-        restart_singbox_kernel()
+        restart_mihomo_kernel()
         return jsonify({'status': 'success'})
         
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)})
 
 if __name__ == '__main__':
-    restart_singbox_kernel()
-    app.run(host='0.0.0.0', port=8889)
+    restart_mihomo_kernel()
+    app.run(host='0.0.0.0', port=48884)
